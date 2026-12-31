@@ -28,9 +28,53 @@ async function fingerPoint(page: Page, id: string): Promise<{ x: number; y: numb
   }
 
   const frame = await auditFrame(page);
-  const point = frame.countries.find((entry) => entry.id === id)?.actionablePoint;
-  expect(point, `${id} has a real tappable pixel on the phone viewport`).toBeTruthy();
-  return point!;
+  const first = frame.countries.find((entry) => entry.id === id)?.actionablePoint;
+  expect(first, `${id} has a real tappable pixel on the phone viewport`).toBeTruthy();
+  return deepestTappablePoint(page, id, first!);
+}
+
+/**
+ * `auditFrame` returns the FIRST grid sample the country owns, which for a thin
+ * or curved polygon (Cuba) can sit less than a pixel inside its edge. A real
+ * touch is delivered at a quantised position, so a pixel on the edge can land
+ * on the bare map instead and the tap is silently not an answer. A learner's
+ * finger aims at the body of the country, so tap where the country is deepest:
+ * the sampled pixel with the most clearance to anything that is not the country.
+ */
+async function deepestTappablePoint(page: Page, id: string, fallback: { x: number; y: number }): Promise<{ x: number; y: number }> {
+  return page.evaluate(({ id: countryId, fallback: start }) => {
+    const owns = (x: number, y: number) => document.elementFromPoint(x, y)
+      ?.closest('[data-action="map-answer"]')?.getAttribute('data-id') === countryId;
+    const clearance = (x: number, y: number) => {
+      if (!owns(x, y)) return 0;
+      for (let radius = 1; radius <= 16; radius += 1) {
+        for (let step = 0; step < 16; step += 1) {
+          const angle = (step / 16) * Math.PI * 2;
+          if (!owns(x + Math.cos(angle) * radius, y + Math.sin(angle) * radius)) return radius - 1;
+        }
+      }
+      return 16;
+    };
+    const shapes = [...document.querySelectorAll<SVGGraphicsElement>(
+      `.map-active-countries .map-country[data-id="${countryId}"] .map-country__shape`)];
+    let best = { x: start.x, y: start.y, clearance: clearance(start.x, start.y) };
+    for (const shape of shapes) {
+      const box = shape.getBoundingClientRect();
+      const x0 = Math.max(box.left, 1);
+      const x1 = Math.min(box.right, window.innerWidth - 1);
+      const y0 = Math.max(box.top, 1);
+      const y1 = Math.min(box.bottom, window.innerHeight - 1);
+      for (let row = 0; row < 24; row += 1) {
+        for (let col = 0; col < 24; col += 1) {
+          const x = x0 + (x1 - x0) * ((col + 0.5) / 24);
+          const y = y0 + (y1 - y0) * ((row + 0.5) / 24);
+          const room = clearance(x, y);
+          if (room > best.clearance) best = { x, y, clearance: room };
+        }
+      }
+    }
+    return { x: best.x, y: best.y };
+  }, { id, fallback });
 }
 
 // This diagnostic is intentionally limited to Locations' known feedback
